@@ -1,0 +1,12 @@
+# This checkout can also contain a working trading installation. New paths
+# stay private until explicitly reviewed and added to the public file list.
+*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/kraken.key.example
+!/dca_final.py
+!/DCA_BTC_DAILY.py
+!/Organize_logs.py
+!/tests/
+!/tests/test_dca.py
