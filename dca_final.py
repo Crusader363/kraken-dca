@@ -87,7 +87,6 @@ PAIRS = {
     "BTC": "XBTUSD",   # minimal fallback
     "SOL": "SOLUSD",   # minimal fallback
     "LINK": "LINKUSD", # minimal fallback
-    # ETH/SOL/etc. will be assembled dynamically at runtime below.
 }
 
 
@@ -149,47 +148,6 @@ def fetch_pair_daily_ohlc_kraken(pair: str, days: int = DAYS_HISTORY_DEFAULT) ->
         s = s.iloc[:-1]
     return s
 
-def _assetpair_alt_to_result_key_map(pairs: Dict[str, str]) -> Dict[str, str]:
-    """
-    Map altname (e.g., 'XBTUSD') -> Kraken Ticker result key (e.g., 'XXBTZUSD').
-    Falls back to heuristics when AssetPairs response lacks exact keys.
-    """
-    url = "https://api.kraken.com/0/public/AssetPairs"
-    pair_list = ",".join(pairs.values())
-    try:
-        r = requests.get(url, params={"pair": pair_list}, timeout=30)
-        r.raise_for_status()
-        res = r.json().get("result", {})
-    except Exception:
-        res = {}
-
-    alt_to_key = {}
-    # Use 'altname' mapping first
-    for k, v in (res or {}).items():
-        if isinstance(v, dict):
-            alt = v.get("altname")
-            if alt:
-                alt_to_key[alt] = k
-
-    # Heuristic fallback
-    for alt in pairs.values():
-        if alt in alt_to_key:
-            continue
-        base = alt[:-3]   # 'XBT' from 'XBTUSD'
-        quote = alt[-3:]  # 'USD'
-        candidates = [f"X{base}Z{quote}", f"XX{base}Z{quote}", f"{base}{quote}"]
-        if res:
-            for cand in candidates:
-                if cand in res:
-                    alt_to_key[alt] = cand
-                    break
-        alt_to_key.setdefault(alt, alt)
-    return alt_to_key
-def _desired_alt_for(sym: str) -> str:
-    # Kraken basenames needed for AssetPairs discovery
-    if sym == "BTC": return "XBT"
-    if sym == "DOGE": return "XDG"   # important
-    return sym
 
 def _alt_for(sym: str) -> str:
     # Altname keys for balances
@@ -216,7 +174,7 @@ def build_pairs_dynamic_from_assetpairs(desired_syms: list[str]) -> dict[str, st
     altmap = _assets_alt_map_cached()  # maps base/quote codes to altnames like XBT/USD (already in file)
 
     out: dict[str, str] = {}
-    desired_alts = {sym: _desired_alt_for(sym) for sym in desired_syms}
+    desired_alts = {sym: _alt_for(sym) for sym in desired_syms}
 
     for k, v in res.items():
         if not isinstance(v, dict):
@@ -315,28 +273,12 @@ def fetch_tickers_usd(pairs: Dict[str, str]) -> Dict[str, float]:
     return {sym: v.get('last', 0.0) for sym, v in book.items()}
 
 
-
-
 # ---------------- Kraken private (trading) ----------------
 def load_api() -> krakenex.API:
     api = krakenex.API()
-    api.load_key(KRAKEN_KEY_PATH)
+    api.load_key(os.environ.get("KRAKEN_KEY_FILE") or KRAKEN_KEY_PATH)
     return api
 
-def get_balances(api: krakenex.API) -> Dict[str, float]:
-    resp = api.query_private("Balance")
-    if resp.get("error"):
-        raise RuntimeError(resp["error"])
-    # Merge staked/earn suffixed balances (e.g., 'XXBT.S')
-    merged: Dict[str, float] = {}
-    for k, v in resp["result"].items():
-        base = k.split('.')[0]
-        merged[base] = merged.get(base, 0.0) + float(v)
-    return merged
-
-def usd_balance_from_balances(bal: Dict[str, float]) -> float:
-    # Treat ZUSD/USDT/USDC conversions only for ZUSD cash. Others ignored.
-    return float(bal.get("ZUSD", 0.0))
 
 def place_market_sell_base(api: krakenex.API, pair: str, base_units: float):
     order = {
@@ -391,11 +333,6 @@ def place_limit_post_only_sell(api: krakenex.API, pair: str, base_units: float, 
         raise RuntimeError(res["error"])
     return res["result"]
 
-def query_orders_info(api: krakenex.API, txids: List[str]):
-    return api.query_private("QueryOrders", {"txid": ",".join(txids)})
-
-def cancel_order(api: krakenex.API, txid: str):
-    return api.query_private("CancelOrder", {"txid": txid})
 
 # ---------------- S4 weights & diagnostics ----------------
 def _softmax(d: Dict[str, float], alpha: float) -> Dict[str, float]:
@@ -504,12 +441,10 @@ def compute_s4_weights_for_latest_month(px_monthly: pd.DataFrame, include_eth: b
     tier2_set = {"ETH","INJ","TIA","XRP"}
     tier3_set = {"PYTH"}
 
-    # pull runtime picks if present
-    try:
-        if RUNTIME_MEME: tier3_set.add(RUNTIME_MEME)
-        if RUNTIME_SPEC: tier3_set.add(RUNTIME_SPEC)
-    except NameError:
-        pass  # safe if globals not set (e.g., in tests)
+    if RUNTIME_MEME:
+        tier3_set.add(RUNTIME_MEME)
+    if RUNTIME_SPEC:
+        tier3_set.add(RUNTIME_SPEC)
 
     def _tier_mul(c: str) -> float:
         if c in tier1_set: return 1.5
@@ -652,29 +587,6 @@ def build_patch_notes(month_text: str, curr_w: Dict[str, float], target_w: Dict[
     return "\n".join(lines), {"into": into, "outof": outof, "same": same}
 
 # ---------------- Portfolio helpers ----------------
-def fetch_assetpair_bases(pairs: Dict[str, str]) -> Dict[str, str]:
-    """
-    For each symbol, discover the Kraken 'base' code to look up balances (e.g., 'XXBT' for BTC).
-    """
-    url = "https://api.kraken.com/0/public/AssetPairs"
-    pair_list = ",".join(pairs.values())
-    r = requests.get(url, params={"pair": pair_list}, timeout=30)
-    r.raise_for_status()
-    res = r.json().get("result", {})
-    out = {}
-    for sym, pair in pairs.items():
-        base_code = None
-        for k, v in res.items():
-            if isinstance(v, dict) and v.get("altname") == pair:
-                base_code = v.get("base")
-                break
-        if not base_code:
-            v = res.get(pair) or {}
-            base_code = v.get("base")
-        if not base_code:
-            base_code = "X"+sym if sym not in ("BTC","XRP","XLM") else ("XXBT" if sym=="BTC" else ("XXRP" if sym=="XRP" else "XXLM"))
-        out[sym] = base_code
-    return out
 
 def _kraken_assets_altname_map() -> Dict[str, str]:
     """
@@ -717,54 +629,6 @@ def get_balances_altmerged(api: krakenex.API) -> Dict[str, float]:
         merged[alt] = merged.get(alt, 0.0) + float(v)
     return merged
 
-def _basecode_to_altname_map_from_pairs(pairs: Dict[str, str]) -> Dict[str, str]:
-    """
-    For each altname pair (e.g., XBTUSD), return mapping base_code (e.g., 'XXBT') -> altname ('XBT').
-    """
-    url = "https://api.kraken.com/0/public/AssetPairs"
-    pair_list = ",".join(pairs.values())
-    try:
-        r = requests.get(url, params={"pair": pair_list}, timeout=30)
-        r.raise_for_status()
-        res = r.json().get("result", {})
-    except Exception:
-        res = {}
-    altmap = _assets_alt_map_cached()
-    out = {}
-    for v in res.values():
-        if not isinstance(v, dict):
-            continue
-        base_code = v.get("base")        # e.g., 'XXBT' or 'SOL'
-        alt = altmap.get(base_code, base_code)
-        out[base_code] = alt
-    return out
-
-def _get_balances_raw(api: krakenex.API) -> Dict[str, float]:
-    resp = api.query_private("Balance")
-    if resp.get("error"):
-        raise RuntimeError(resp["error"])
-    return {k: float(v) for k, v in resp["result"].items()}
-
-def _candidate_balance_keys(sym: str) -> List[str]:
-    # Kraken often uses 'X'/'Z' or double-letter prefixes. We try a generous set.
-    alt = {"BTC":"XBT","ETH":"ETH","SOL":"SOL","AVAX":"AVAX","DOT":"DOT","ATOM":"ATOM",
-           "AAVE":"AAVE","UNI":"UNI","CRO":"CRO","LINK":"LINK","XRP":"XRP","XLM":"XLM"}[sym]
-    cands = set()
-    base_codes = [alt, f"X{alt}", f"XX{alt}"]
-    for b in base_codes:
-        cands.add(b)
-        cands.add(b + ".S")   # staking/earn suffix
-    return sorted(cands)
-
-import re as _re
-
-
-
-def _match_keys_for_alt(alt: str, balance_keys: List[str]) -> List[str]:
-    # Accept ALT, XALT, XXALT with optional ".<suffix>" (staking/earn variants)
-    # e.g., XBT, XXBT, XXBT.S, XRP, XXRP.S, SOL, XSOL, etc.
-    pattern = _re.compile(rf'^(?:X{{0,2}})?{_re.escape(alt)}(?:\..+)?$')
-    return [k for k in balance_keys if pattern.match(k)]
 
 def compute_live_portfolio(api: krakenex.API,
                            pairs: Dict[str, str],
@@ -776,7 +640,6 @@ def compute_live_portfolio(api: krakenex.API,
     book = fetch_ticker_book(pairs)
 
     coin_usd: Dict[str, float] = {}
-    debug_lines: List[str] = []
 
     for sym in pairs.keys():
         if (not include_eth) and sym == "ETH":
@@ -786,17 +649,11 @@ def compute_live_portfolio(api: krakenex.API,
         px = float(book.get(sym, {}).get('last', 0.0))
         usd_val = units * px
         coin_usd[sym] = usd_val
-        debug_lines.append(f"[BAL] {sym} (alt {alt}) units={units}; px={px}; usd={usd_val}")
 
     # Cash: after alt-merge USD is under 'USD'
     usd_cash = float(bal_alt.get("USD", 0.0))
     total_val = usd_cash + sum(coin_usd.values())
 
-    try:
-        for ln in debug_lines:
-            print_ascii(ln, force_ascii=True)
-    except Exception:
-        pass
 
     return total_val, coin_usd, usd_cash
 
@@ -890,7 +747,7 @@ def run_monthly_rebalance(api: krakenex.API,
                 print_ascii(f"[TRADE] SELL (market) {c} ≈ ${usd:.2f}", force_ascii=True)
                 res = place_market_sell_base(api, pair, units)
             print(res)
-            txids = res.get("txid") or res.get("txid", [])
+            txids = res.get("txid", [])
             if txids: tx_sells.extend(txids if isinstance(txids, list) else [txids])
             time.sleep(SLEEP_BETWEEN_ORDERS_SEC)
 
@@ -898,9 +755,8 @@ def run_monthly_rebalance(api: krakenex.API,
         print_ascii(f"[INFO] Waiting up to {maker_timeout_sec}s for sell fills...", force_ascii=True)
         time.sleep(maker_timeout_sec)
 
-    # Refresh after sells
-    book = fetch_ticker_book(pairs)
-    prices = {k: v['last'] for k, v in book.items()}
+    if maker_mode and planned_buys:
+        book = fetch_ticker_book(pairs)
 
     # Execute buys
     if planned_buys:
@@ -979,8 +835,8 @@ def main():
     month_text = month_readable()
 
     # ===== Desired universe from tiers + flags =====
-    tier1 = ["BTC", "SOL", "LINK"]                 # ~55–65%
-    tier2 = ["ETH", "INJ", "TIA", "XRP"]                  # ~20–25%
+    tier1 = ["BTC", "SOL", "LINK"]
+    tier2 = ["ETH", "INJ", "TIA", "XRP"]
     tier3_base = ["PYTH"]                          # high convexity core
     meme_coin = args.meme_coin                     # "WIF" or "DOGE"
     spec_coin = [args.spec_coin] if args.spec_coin else []
@@ -999,8 +855,6 @@ def main():
 
     # ========== MONTHLY STEP (ALWAYS CHECK FIRST) ==========
 
-    # Use the dynamic 'pairs' we just built above
-    # (already filtered for --include-eth when we created 'desired')
 
     # Force flag must always recompute (no skip path)
     if args.force_reweight:
@@ -1050,7 +904,7 @@ def main():
             print_ascii(f"[WARN] Live balances unavailable ({e}); assuming current weights = 0 for delta preview.", force_ascii=True)
 
     print_weight_delta_report(month_text, curr_w, w, ascii_only=args.ascii)
-    notes_text, groups = build_patch_notes(month_text, curr_w, w, st.get("last_diags", {}), band_pct=args.rebalance_band)
+    notes_text, _ = build_patch_notes(month_text, curr_w, w, st.get("last_diags", {}), band_pct=args.rebalance_band)
     print_ascii("\n" + notes_text + "\n", force_ascii=args.ascii)
 
     # Logs
@@ -1069,7 +923,7 @@ def main():
 
     # Monthly rebalance before weekly buys (reweight-only short-circuit)
     if args.reweight_only:
-        st["last_run_week"] = wk_key  # mark for idempotence if desired
+        st["last_run_week"] = wk_key
         persist_state()
         print_ascii("[DONE] Reweight-only run finished.", force_ascii=True)
         return
@@ -1117,7 +971,6 @@ def main():
                         if not pair:
                             continue
 
-                        # Log the month-start flush with scoped variables
                         print_ascii(f"[BUCKET] Flush month-start {coin}: ${amt:.2f}", force_ascii=True)
 
                         if args.dry_run:
@@ -1174,7 +1027,6 @@ def main():
         threshold = float(args.bucket_threshold) if args.bucket_threshold is not None else (1.5 * args.min_usd)
         quarter_min = 0.25 * args.min_usd
 
-        spent = 0.0
         for coin, usd in sorted(to_spend_map.items(), key=lambda kv: kv[1], reverse=True):
             usd_amt = round(usd, ROUND_USD)
 
@@ -1198,7 +1050,6 @@ def main():
                             print_ascii(f"[INFO] BUY (market) {coin} ${usd_amt:.2f}", force_ascii=True)
                             res = place_market_buy_usd(api, pair, usd_amt)
                         print_ascii(str(res), force_ascii=True)
-                        spent += usd_amt
                         time.sleep(SLEEP_BETWEEN_ORDERS_SEC)
                     except Exception as e:
                         print_ascii(f"[WARN] Weekly buy for {coin} skipped: {e}", force_ascii=True)
@@ -1242,7 +1093,6 @@ def main():
                         print_ascii(f"[INFO] BUY (bucket, market) {coin} ${buy_usd:.2f}", force_ascii=True)
                         res = place_market_buy_usd(api, pair, buy_usd)
                     print_ascii(str(res), force_ascii=True)
-                    spent += buy_usd
                     time.sleep(SLEEP_BETWEEN_ORDERS_SEC)
                 b = {"usd": 0.0, "weeks": 0}
 
@@ -1269,7 +1119,6 @@ def main():
                             print_ascii(f"[INFO] BUY (bucket MAX-WEEKS, market) {coin} ${buy_usd:.2f}", force_ascii=True)
                             res = place_market_buy_usd(api, pair, buy_usd)
                         print_ascii(str(res), force_ascii=True)
-                        spent += buy_usd
                         time.sleep(SLEEP_BETWEEN_ORDERS_SEC)
                     b = {"usd": 0.0, "weeks": 0}
                 else:
@@ -1299,7 +1148,6 @@ def main():
 
 
     print_ascii("\n[DONE] Weekly + Monthly flow complete.\n", force_ascii=True)
-
 
 
 if __name__ == "__main__":

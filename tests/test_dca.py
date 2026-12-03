@@ -4,6 +4,7 @@ import contextlib
 import datetime as dt
 import io
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -39,6 +40,14 @@ class OfflineTests(unittest.TestCase):
     def run_cli(self, module, *args):
         with patch.object(sys, "argv", ["dca", *args]):
             module.main()
+
+    def test_private_key_file_selection(self):
+        for module in (dca, daily):
+            with patch.object(module.krakenex, "API") as api:
+                for value, expected in [("", module.KRAKEN_KEY_PATH), ("external.key", "external.key")]:
+                    with patch.dict(os.environ, {"KRAKEN_KEY_FILE": value}):
+                        module.load_api()
+                        api.return_value.load_key.assert_called_with(expected)
 
     def test_paper_preview_from_public_responses(self):
         # Synthetic daily candles ending yesterday, including a full signal history.

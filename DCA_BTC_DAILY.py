@@ -15,7 +15,6 @@ import time
 
 import krakenex
 
-# ---- Defaults (edit if you want) ----
 PAIR_DEFAULT = "XBTUSD"          # Kraken BTC/USD altname
 USD_PER_DAY_DEFAULT = 20.00      # how much USD to spend daily
 ROUND_USD = 2
@@ -51,7 +50,7 @@ def today_key(local_tz: dt.tzinfo | None = None) -> str:
 
 def load_api() -> krakenex.API:
     api = krakenex.API()
-    api.load_key(KRAKEN_KEY_PATH)
+    api.load_key(os.environ.get("KRAKEN_KEY_FILE") or KRAKEN_KEY_PATH)
     return api
 
 
@@ -73,7 +72,7 @@ def place_market_buy_usd(api: krakenex.API, pair: str, usd_amount: float):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Daily BTC DCA (Kraken) — simplest possible")
+    p = argparse.ArgumentParser(description="Fixed-amount daily DCA on Kraken")
     p.add_argument("--usd", type=float, default=USD_PER_DAY_DEFAULT, help="USD to spend per day")
     p.add_argument("--pair", type=str, default=PAIR_DEFAULT, help="Kraken pair altname (e.g., XBTUSD)")
     p.add_argument("--dry-run", action="store_true", help="Print what would happen, do not place an order")
@@ -95,7 +94,6 @@ def main():
 
     if args.dry_run:
         print("[DRY RUN] No order placed.")
-        # Still mark as done? Usually no — keep it unmarked.
         return
 
     api = load_api()
